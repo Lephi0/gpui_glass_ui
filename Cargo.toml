@@ -1,0 +1,36 @@
+[package]
+name = "gpui_glass_ui"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Windows 11 DWM Acrylic glass surfaces, frameless window helpers, and translucent GPUI UI components"
+
+[features]
+default = ["serde"]
+serde = ["dep:serde"]
+
+[dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.14" }
+raw-window-handle = "0.6"
+serde = { version = "1.0", default-features = false, features = ["derive", "std"], optional = true }
+unicode-segmentation = "1.12"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Devices_HumanInterfaceDevice",
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+serde_json = { version = "1.0", default-features = false, features = ["std"] }
