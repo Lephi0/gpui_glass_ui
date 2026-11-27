@@ -1,7 +1,9 @@
 use crate::style::BackgroundMode;
+use gpui::{Image, ImageFormat, RenderImage, SvgRenderer};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 #[cfg(windows)]
 use std::ffi::c_void;
+use std::sync::Arc;
 
 #[cfg(windows)]
 use windows_sys::Win32::{
@@ -14,8 +16,11 @@ use windows_sys::Win32::{
             DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmFlush, DwmSetWindowAttribute,
         },
         Gdi::{
-            GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
-            MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
+            DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, GetMonitorInfoW, HALFTONE,
+            HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY,
+            MONITORINFO, MonitorFromPoint, MonitorFromWindow, ReleaseDC, SRCCOPY, SelectObject,
+            SetStretchBltMode, StretchBlt,
         },
     },
     System::{
@@ -1197,11 +1202,306 @@ pub fn trim_process_working_set() {
     }
 }
 
+/// Applies 3 passes of an O(1)-per-pixel separable sliding-window box blur with edge clamping
+/// to approximate a smooth Gaussian blur on packed 24-bit RGB data.
+pub(crate) fn box_blur_rgb_3pass(rgb: &mut [u8], width: usize, height: usize, radius: usize) {
+    if width == 0 || height == 0 || radius == 0 || rgb.len() != width * height * 3 {
+        return;
+    }
+
+    let window = radius * 2 + 1;
+    let mut temp = vec![0u8; rgb.len()];
+
+    for _ in 0..3 {
+        // Horizontal pass: rgb -> temp
+        for y in 0..height {
+            let row_off = y * width * 3;
+            let mut sum_r = rgb[row_off] as u32 * (radius as u32 + 1);
+            let mut sum_g = rgb[row_off + 1] as u32 * (radius as u32 + 1);
+            let mut sum_b = rgb[row_off + 2] as u32 * (radius as u32 + 1);
+            for dx in 1..=radius {
+                let sx = dx.min(width - 1);
+                let off = row_off + sx * 3;
+                sum_r += rgb[off] as u32;
+                sum_g += rgb[off + 1] as u32;
+                sum_b += rgb[off + 2] as u32;
+            }
+
+            for x in 0..width {
+                let dst = row_off + x * 3;
+                temp[dst] = (sum_r / window as u32) as u8;
+                temp[dst + 1] = (sum_g / window as u32) as u8;
+                temp[dst + 2] = (sum_b / window as u32) as u8;
+
+                let add_x = (x + radius + 1).min(width - 1);
+                let sub_x = x.saturating_sub(radius);
+                let add_off = row_off + add_x * 3;
+                let sub_off = row_off + sub_x * 3;
+                sum_r = sum_r + rgb[add_off] as u32 - rgb[sub_off] as u32;
+                sum_g = sum_g + rgb[add_off + 1] as u32 - rgb[sub_off + 1] as u32;
+                sum_b = sum_b + rgb[add_off + 2] as u32 - rgb[sub_off + 2] as u32;
+            }
+        }
+
+        // Vertical pass: temp -> rgb
+        for x in 0..width {
+            let col_off = x * 3;
+            let mut sum_r = temp[col_off] as u32 * (radius as u32 + 1);
+            let mut sum_g = temp[col_off + 1] as u32 * (radius as u32 + 1);
+            let mut sum_b = temp[col_off + 2] as u32 * (radius as u32 + 1);
+            for dy in 1..=radius {
+                let sy = dy.min(height - 1);
+                let off = (sy * width + x) * 3;
+                sum_r += temp[off] as u32;
+                sum_g += temp[off + 1] as u32;
+                sum_b += temp[off + 2] as u32;
+            }
+
+            for y in 0..height {
+                let dst = (y * width + x) * 3;
+                rgb[dst] = (sum_r / window as u32) as u8;
+                rgb[dst + 1] = (sum_g / window as u32) as u8;
+                rgb[dst + 2] = (sum_b / window as u32) as u8;
+
+                let add_y = (y + radius + 1).min(height - 1);
+                let sub_y = y.saturating_sub(radius);
+                let add_off = (add_y * width + x) * 3;
+                let sub_off = (sub_y * width + x) * 3;
+                sum_r = sum_r + temp[add_off] as u32 - temp[sub_off] as u32;
+                sum_g = sum_g + temp[add_off + 1] as u32 - temp[sub_off + 1] as u32;
+                sum_b = sum_b + temp[add_off + 2] as u32 - temp[sub_off + 2] as u32;
+            }
+        }
+    }
+}
+
+/// Applies subtle Rec.709 saturation lift to match Windows 11 Acrylic without introducing blocky noise.
+pub(crate) fn apply_acrylic_backdrop_finish(rgb: &mut [u8], width: usize, height: usize) {
+    if width == 0 || height == 0 || rgb.len() != width * height * 3 {
+        return;
+    }
+
+    const SAT: f32 = 1.10;
+    for px in rgb.chunks_exact_mut(3) {
+        let r = px[0] as f32;
+        let g = px[1] as f32;
+        let b = px[2] as f32;
+        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        px[0] = (luma + (r - luma) * SAT).round().clamp(0.0, 255.0) as u8;
+        px[1] = (luma + (g - luma) * SAT).round().clamp(0.0, 255.0) as u8;
+        px[2] = (luma + (b - luma) * SAT).round().clamp(0.0, 255.0) as u8;
+    }
+}
+
+/// Encodes packed top-down RGB pixels into a 24-bit uncompressed bottom-up BMP byte buffer.
+pub(crate) fn encode_rgb_bmp_24(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    let row_bytes = w * 3;
+    let row_stride = (row_bytes + 3) & !3;
+    let pixel_bytes = row_stride * h;
+    let file_size = 54 + pixel_bytes;
+
+    let mut out = Vec::with_capacity(file_size);
+    // BITMAPFILEHEADER (14 bytes)
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&(file_size as u32).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&54u32.to_le_bytes());
+    // BITMAPINFOHEADER (40 bytes)
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(width as i32).to_le_bytes());
+    out.extend_from_slice(&(height as i32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&24u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0i32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+
+    let pad_len = row_stride - row_bytes;
+    for y in (0..h).rev() {
+        let row_start = y * row_bytes;
+        for x in 0..w {
+            let p = row_start + x * 3;
+            out.push(rgb[p + 2]);
+            out.push(rgb[p + 1]);
+            out.push(rgb[p]);
+        }
+        out.resize(out.len() + pad_len, 0);
+    }
+    out
+}
+
+/// Captures the monitor work area `[left, top, right, bottom]` in physical pixels, downscales and
+/// applies a 3-pass Gaussian-approximated Acrylic blur, and decodes it synchronously into a GPUI `RenderImage`.
+pub fn capture_blurred_work_area_image(
+    work_rect: [i32; 4],
+    svg_renderer: SvgRenderer,
+) -> Option<Arc<RenderImage>> {
+    #[cfg(windows)]
+    unsafe {
+        let work_w = (work_rect[2] - work_rect[0]).max(1);
+        let work_h = (work_rect[3] - work_rect[1]).max(1);
+        let scale = (work_w.max(work_h) as f32 / 480.0).max(1.0);
+        let dst_w = ((work_w as f32 / scale).round() as u32).max(16);
+        let dst_h = ((work_h as f32 / scale).round() as u32).max(16);
+
+        let screen_dc = GetDC(std::ptr::null_mut());
+        if screen_dc.is_null() {
+            return None;
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_null() {
+            let _ = ReleaseDC(std::ptr::null_mut(), screen_dc);
+            return None;
+        }
+        let hbm = CreateCompatibleBitmap(screen_dc, dst_w as i32, dst_h as i32);
+        if hbm.is_null() {
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(std::ptr::null_mut(), screen_dc);
+            return None;
+        }
+
+        let old_obj = SelectObject(mem_dc, hbm as _);
+        let _ = SetStretchBltMode(mem_dc, HALFTONE);
+        let blt_ok = StretchBlt(
+            mem_dc,
+            0,
+            0,
+            dst_w as i32,
+            dst_h as i32,
+            screen_dc,
+            work_rect[0],
+            work_rect[1],
+            work_w,
+            work_h,
+            SRCCOPY,
+        ) != 0;
+
+        let mut bgra = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: dst_w as i32,
+                biHeight: -(dst_h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                biSizeImage: 0,
+                biXPelsPerMeter: 0,
+                biYPelsPerMeter: 0,
+                biClrUsed: 0,
+                biClrImportant: 0,
+            },
+            bmiColors: [std::mem::zeroed()],
+        };
+
+        let dib_ok = blt_ok
+            && GetDIBits(
+                mem_dc,
+                hbm,
+                0,
+                dst_h,
+                bgra.as_mut_ptr() as *mut c_void,
+                &mut bmi,
+                DIB_RGB_COLORS,
+            ) != 0;
+
+        let _ = SelectObject(mem_dc, old_obj);
+        let _ = DeleteObject(hbm as _);
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(std::ptr::null_mut(), screen_dc);
+
+        if !dib_ok {
+            return None;
+        }
+
+        let px_count = (dst_w as usize) * (dst_h as usize);
+        let mut rgb = Vec::with_capacity(px_count * 3);
+        for chunk in bgra.chunks_exact(4) {
+            rgb.push(chunk[2]);
+            rgb.push(chunk[1]);
+            rgb.push(chunk[0]);
+        }
+
+        box_blur_rgb_3pass(&mut rgb, dst_w as usize, dst_h as usize, 10);
+        apply_acrylic_backdrop_finish(&mut rgb, dst_w as usize, dst_h as usize);
+        let bmp = encode_rgb_bmp_24(dst_w, dst_h, &rgb);
+        Image::from_bytes(ImageFormat::Bmp, bmp)
+            .to_image_data(svg_renderer)
+            .ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (work_rect, svg_renderer);
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_rect_to_work_area, compute_overlay_rect_in_work_area, resolve_window_pos_in_work_area,
+        apply_acrylic_backdrop_finish, box_blur_rgb_3pass, clamp_rect_to_work_area,
+        compute_overlay_rect_in_work_area, encode_rgb_bmp_24, resolve_window_pos_in_work_area,
     };
+
+    #[test]
+    fn test_box_blur_rgb_3pass_smooths_impulse_and_preserves_constant() {
+        let mut constant = vec![120u8; 9 * 9 * 3];
+        box_blur_rgb_3pass(&mut constant, 9, 9, 2);
+        assert!(constant.iter().all(|&c| c == 120));
+
+        let mut impulse = vec![0u8; 11 * 11 * 3];
+        let center = (5 * 11 + 5) * 3;
+        impulse[center] = 255;
+        impulse[center + 1] = 255;
+        impulse[center + 2] = 255;
+        box_blur_rgb_3pass(&mut impulse, 11, 11, 2);
+        assert!(impulse[center] < 255);
+        assert!(impulse[(5 * 11 + 6) * 3] > 0);
+        assert!(impulse[(5 * 11 + 5) * 3] >= impulse[(5 * 11 + 7) * 3]);
+    }
+
+    #[test]
+    fn test_acrylic_backdrop_finish_preserves_uniform_gray_without_grain() {
+        let mut gray = vec![120u8; 9 * 9 * 3];
+        apply_acrylic_backdrop_finish(&mut gray, 9, 9);
+        assert!(gray.iter().all(|&c| c == 120));
+    }
+
+    #[test]
+    fn test_encode_rgb_bmp_24_valid_header_and_dimensions() {
+        let w = 5u32;
+        let h = 3u32;
+        let mut rgb = vec![0u8; (w * h * 3) as usize];
+        // Top-left pixel (y=0, x=0) -> RGB(10, 20, 30)
+        rgb[0] = 10;
+        rgb[1] = 20;
+        rgb[2] = 30;
+        // Bottom-right pixel (y=2, x=4) -> RGB(40, 50, 60)
+        let br = ((2 * w + 4) * 3) as usize;
+        rgb[br] = 40;
+        rgb[br + 1] = 50;
+        rgb[br + 2] = 60;
+
+        let bmp = encode_rgb_bmp_24(w, h, &rgb);
+        assert_eq!(&bmp[0..2], b"BM");
+        // Stride for 5*3 = 15 bytes padded to 4-byte boundary = 16 bytes/row => 54 + 16*3 = 102
+        assert_eq!(u32::from_le_bytes(bmp[2..6].try_into().unwrap()), 102);
+        assert_eq!(u32::from_le_bytes(bmp[10..14].try_into().unwrap()), 54);
+        assert_eq!(i32::from_le_bytes(bmp[18..22].try_into().unwrap()), 5);
+        assert_eq!(i32::from_le_bytes(bmp[22..26].try_into().unwrap()), 3);
+        assert_eq!(bmp.len(), 102);
+
+        // Bottom-up row 0 in BMP is y=2; pixel x=4 starts at 54 + 4*3 = 66 in BGR order
+        assert_eq!(&bmp[66..69], &[60, 50, 40]);
+        // Top row y=0 is BMP row 2 starting at 54 + 2*16 = 86 in BGR order
+        assert_eq!(&bmp[86..89], &[30, 20, 10]);
+    }
 
     #[test]
     fn test_resolve_window_pos_in_work_area() {
