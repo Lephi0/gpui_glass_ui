@@ -26,7 +26,7 @@ pub fn with_alpha(mut color: Hsla, alpha_scale: f32) -> Hsla {
     color
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum BackgroundMode {
     #[default]
@@ -50,7 +50,7 @@ impl BackgroundMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum GlassTintPreset {
     #[cfg_attr(
@@ -100,7 +100,7 @@ pub fn is_light_rgb(rgb: [u8; 3]) -> bool {
     0.2126 * r + 0.7152 * g + 0.0722 * b >= 0.52
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum GlassBackgroundPattern {
     #[default]
@@ -263,6 +263,14 @@ pub struct GlassPalette {
 }
 
 impl GlassPalette {
+    pub fn accent_rgb(&self) -> [u8; 3] {
+        if self.is_light {
+            [36, 108, 232]
+        } else {
+            [66, 136, 248]
+        }
+    }
+
     pub fn for_theme(is_light: bool) -> Self {
         if is_light {
             Self {

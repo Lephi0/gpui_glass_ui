@@ -10,10 +10,12 @@ use windows_sys::Win32::{
     Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::{
         Dwm::{
-            DWM_SYSTEMBACKDROP_TYPE, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR,
-            DWMWA_CLOAK, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TRANSITIONS_FORCEDISABLED,
-            DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
-            DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmFlush, DwmSetWindowAttribute,
+            DWM_SYSTEMBACKDROP_TYPE, DWMNCRP_DISABLED, DWMNCRP_ENABLED, DWMSBT_NONE,
+            DWMSBT_TRANSIENTWINDOW, DWMWA_BORDER_COLOR, DWMWA_CLOAK, DWMWA_COLOR_NONE,
+            DWMWA_NCRENDERING_POLICY, DWMWA_SYSTEMBACKDROP_TYPE,
+            DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_USE_IMMERSIVE_DARK_MODE,
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+            DwmExtendFrameIntoClientArea, DwmFlush, DwmSetWindowAttribute,
         },
         Gdi::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
@@ -41,15 +43,15 @@ use windows_sys::Win32::{
             KEYEVENTF_KEYUP, SendInput, SetActiveWindow, SetFocus, VK_LWIN, VK_MENU, VK_RWIN,
         },
         WindowsAndMessaging::{
-            BringWindowToTop, CallWindowProcW, DefWindowProcW, FindWindowExW, GWL_EXSTYLE,
-            GWL_STYLE, GWLP_WNDPROC, GetCursorPos, GetForegroundWindow, GetPropW,
-            GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-            HWND_NOTOPMOST, HWND_TOPMOST, IsWindowVisible, RemovePropW, SM_CXSCREEN, SM_CYSCREEN,
-            SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-            SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetPropW,
-            SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync, WM_NCACTIVATE,
-            WM_NCDESTROY, WNDPROC, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX,
-            WS_MINIMIZEBOX, WS_SYSMENU,
+            BeginDeferWindowPos, BringWindowToTop, CallWindowProcW, DefWindowProcW,
+            DeferWindowPos, EndDeferWindowPos, FindWindowExW, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC,
+            GetCursorPos, GetForegroundWindow, GetPropW, GetSystemMetrics, GetWindowLongPtrW,
+            GetWindowRect, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
+            IsWindowVisible, RemovePropW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW,
+            SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetPropW, SetWindowLongPtrW,
+            SetWindowPos, ShowWindow, ShowWindowAsync, WM_NCACTIVATE, WM_NCDESTROY, WNDPROC,
+            WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU,
         },
     },
 };
@@ -247,15 +249,6 @@ unsafe fn suppress_window_caption_controls(hwnd: HWND) -> bool {
         let new_style = style & !CAPTION_CONTROLS_STRIP_MASK;
         if new_style != style {
             SetWindowLongPtrW(hwnd, GWL_STYLE, new_style);
-            let _ = SetWindowPos(
-                hwnd,
-                std::ptr::null_mut(),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
             return true;
         }
         false
@@ -282,11 +275,17 @@ pub fn sync_window_blur(hwnd_raw: Option<isize>, mode: BackgroundMode, is_light:
             // so Windows 11 DWMWA_SYSTEMBACKDROP_TYPE (TransientWindow Acrylic) takes precedence cleanly.
             clear_legacy_composition_attribute(hwnd);
 
-            let default_border: u32 = DWMWA_COLOR_DEFAULT;
-
-            match mode {
+            let border_color: u32 = match mode {
                 BackgroundMode::FrostedGlass => {
                     set_always_active_backdrop(hwnd, true);
+
+                    let nc_policy: u32 = DWMNCRP_ENABLED as u32;
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_NCRENDERING_POLICY as u32,
+                        &nc_policy as *const u32 as *const _,
+                        std::mem::size_of::<u32>() as u32,
+                    );
 
                     let margins = MARGINS {
                         cxLeftWidth: -1,
@@ -311,9 +310,18 @@ pub fn sync_window_blur(hwnd_raw: Option<isize>, mode: BackgroundMode, is_light:
                         &backdrop_acrylic as *const _ as *const _,
                         std::mem::size_of::<DWM_SYSTEMBACKDROP_TYPE>() as u32,
                     );
+                    DWMWA_COLOR_DEFAULT
                 }
                 BackgroundMode::Transparent => {
                     set_always_active_backdrop(hwnd, false);
+
+                    let nc_policy: u32 = DWMNCRP_DISABLED as u32;
+                    let _ = DwmSetWindowAttribute(
+                        hwnd,
+                        DWMWA_NCRENDERING_POLICY as u32,
+                        &nc_policy as *const u32 as *const _,
+                        std::mem::size_of::<u32>() as u32,
+                    );
 
                     let backdrop_none: DWM_SYSTEMBACKDROP_TYPE = DWMSBT_NONE;
                     let _ = DwmSetWindowAttribute(
@@ -338,13 +346,14 @@ pub fn sync_window_blur(hwnd_raw: Option<isize>, mode: BackgroundMode, is_light:
                         &corner_pref as *const u32 as *const _,
                         std::mem::size_of::<u32>() as u32,
                     );
+                    DWMWA_COLOR_NONE
                 }
-            }
+            };
 
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_BORDER_COLOR as u32,
-                &default_border as *const u32 as *const _,
+                &border_color as *const u32 as *const _,
                 std::mem::size_of::<u32>() as u32,
             );
 
@@ -367,6 +376,27 @@ pub fn sync_window_blur(hwnd_raw: Option<isize>, mode: BackgroundMode, is_light:
     }
     #[cfg(not(windows))]
     let _ = (hwnd_raw, mode, is_light);
+}
+
+/// Sets the native Windows 11 DWM 1px border color (`Some([r, g, b])`) or restores the OS default (`None`).
+pub fn set_window_border_color(hwnd_raw: Option<isize>, rgb: Option<[u8; 3]>) {
+    #[cfg(windows)]
+    if let Some(raw) = hwnd_raw {
+        let color: u32 = match rgb {
+            Some([r, g, b]) => u32::from(r) | (u32::from(g) << 8) | (u32::from(b) << 16),
+            None => DWMWA_COLOR_DEFAULT,
+        };
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                raw as HWND,
+                DWMWA_BORDER_COLOR as u32,
+                &color as *const u32 as *const _,
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (hwnd_raw, rgb);
 }
 
 /// Resizes the window to the exact physical dimensions `(width_px, height_px)` without moving its top-left corner.
@@ -612,7 +642,7 @@ pub fn find_own_window_by_title(title: &str) -> Option<isize> {
 }
 
 #[cfg(windows)]
-unsafe fn work_area_from_hmon_or_fallback(hmon: HMONITOR) -> [i32; 4] {
+unsafe fn monitor_rect_from_hmon_or_fallback(hmon: HMONITOR, full_monitor: bool) -> [i32; 4] {
     unsafe {
         if !hmon.is_null() {
             let mut info = MONITORINFO {
@@ -632,12 +662,12 @@ unsafe fn work_area_from_hmon_or_fallback(hmon: HMONITOR) -> [i32; 4] {
                 dwFlags: 0,
             };
             if GetMonitorInfoW(hmon, &mut info) != 0 {
-                return [
-                    info.rcWork.left,
-                    info.rcWork.top,
-                    info.rcWork.right,
-                    info.rcWork.bottom,
-                ];
+                let rect = if full_monitor {
+                    info.rcMonitor
+                } else {
+                    info.rcWork
+                };
+                return [rect.left, rect.top, rect.right, rect.bottom];
             }
         }
 
@@ -645,6 +675,11 @@ unsafe fn work_area_from_hmon_or_fallback(hmon: HMONITOR) -> [i32; 4] {
         let screen_h = GetSystemMetrics(SM_CYSCREEN).max(600);
         [0, 0, screen_w, screen_h]
     }
+}
+
+#[cfg(windows)]
+unsafe fn work_area_from_hmon_or_fallback(hmon: HMONITOR) -> [i32; 4] {
+    unsafe { monitor_rect_from_hmon_or_fallback(hmon, false) }
 }
 
 /// Returns `[left, top, right, bottom]` of the target monitor's work area in physical pixels.
@@ -662,6 +697,29 @@ pub fn get_monitor_work_area_for_hwnd(
             MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
         };
         work_area_from_hmon_or_fallback(hmon)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd_raw, fallback_pos_px);
+        [0, 0, 1920, 1080]
+    }
+}
+
+/// Returns `[left, top, right, bottom]` of the target monitor's full screen bounds in physical pixels.
+pub fn get_monitor_full_rect_for_hwnd(
+    hwnd_raw: Option<isize>,
+    fallback_pos_px: Option<[i32; 2]>,
+) -> [i32; 4] {
+    #[cfg(windows)]
+    unsafe {
+        let hmon = if let Some(raw) = hwnd_raw {
+            MonitorFromWindow(raw as HWND, MONITOR_DEFAULTTONEAREST)
+        } else if let Some([x, y]) = fallback_pos_px {
+            MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST)
+        } else {
+            MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY)
+        };
+        monitor_rect_from_hmon_or_fallback(hmon, true)
     }
     #[cfg(not(windows))]
     {
@@ -907,6 +965,110 @@ pub fn position_window_px_no_activate(hwnd_raw: Option<isize>, pos_px: [i32; 2],
     }
     #[cfg(not(windows))]
     let _ = (hwnd_raw, pos_px, size_px);
+}
+
+/// Atomically moves multiple native windows to physical `(x, y)` positions in a single DWM frame
+/// using `BeginDeferWindowPos` / `DeferWindowPos` / `EndDeferWindowPos`.
+pub fn batch_move_windows_px(moves: &[(isize, [i32; 2])]) {
+    #[cfg(windows)]
+    unsafe {
+        if moves.is_empty() {
+            return;
+        }
+        let mut hdwp = BeginDeferWindowPos(moves.len() as i32);
+        if !hdwp.is_null() {
+            for &(raw, [x, y]) in moves {
+                hdwp = DeferWindowPos(
+                    hdwp,
+                    raw as HWND,
+                    std::ptr::null_mut(),
+                    x,
+                    y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                if hdwp.is_null() {
+                    break;
+                }
+            }
+            if !hdwp.is_null() && EndDeferWindowPos(hdwp) != 0 {
+                return;
+            }
+        }
+        for &(raw, [x, y]) in moves {
+            let _ = SetWindowPos(
+                raw as HWND,
+                std::ptr::null_mut(),
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = moves;
+}
+
+/// Stacks native windows in exact top-to-bottom Z-order without moving, resizing, or activating them.
+pub fn stack_windows_z_order(ordered_top_to_bottom: &[isize], always_on_top: bool) {
+    #[cfg(windows)]
+    unsafe {
+        if ordered_top_to_bottom.is_empty() {
+            return;
+        }
+        let top_anchor = if always_on_top {
+            HWND_TOPMOST
+        } else {
+            HWND_TOP
+        };
+        let mut hdwp = BeginDeferWindowPos(ordered_top_to_bottom.len() as i32);
+        if !hdwp.is_null() {
+            for (idx, &raw) in ordered_top_to_bottom.iter().enumerate() {
+                let insert_after = if idx == 0 {
+                    top_anchor
+                } else {
+                    ordered_top_to_bottom[idx - 1] as HWND
+                };
+                hdwp = DeferWindowPos(
+                    hdwp,
+                    raw as HWND,
+                    insert_after,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+                if hdwp.is_null() {
+                    break;
+                }
+            }
+            if !hdwp.is_null() && EndDeferWindowPos(hdwp) != 0 {
+                return;
+            }
+        }
+        for (idx, &raw) in ordered_top_to_bottom.iter().enumerate() {
+            let insert_after = if idx == 0 {
+                top_anchor
+            } else {
+                ordered_top_to_bottom[idx - 1] as HWND
+            };
+            let _ = SetWindowPos(
+                raw as HWND,
+                insert_after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (ordered_top_to_bottom, always_on_top);
 }
 
 #[cfg(windows)]
