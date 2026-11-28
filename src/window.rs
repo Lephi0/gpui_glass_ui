@@ -1,4 +1,7 @@
-use crate::style::{GlassBackgroundPattern, GlassStyle};
+use crate::style::{
+    DEFAULT_GLASS_PATTERN_GRID_SIZE, GlassBackgroundPattern, GlassStyle,
+    MAX_GLASS_PATTERN_GRID_SIZE, MIN_GLASS_PATTERN_GRID_SIZE,
+};
 use gpui::{
     Bounds, Div, Image, ImageFormat, IntoElement, ParentElement, Pixels, RenderImage, Size,
     Styled, SvgRenderer, TitlebarOptions, WindowBackgroundAppearance, WindowBounds, WindowKind,
@@ -7,35 +10,42 @@ use gpui::{
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Logical pixel spacing between seamless background dots or grid lines.
-pub const GLASS_PATTERN_PITCH: f32 = 20.0;
-const PATTERN_TILE_CELLS: u32 = 8;
-const MAX_CACHED_PATTERN_TILES: usize = 8;
+/// Default logical pixel spacing between seamless background dots or grid lines.
+pub const GLASS_PATTERN_PITCH: f32 = DEFAULT_GLASS_PATTERN_GRID_SIZE;
+const TARGET_TILE_LOGICAL_PX: f32 = 160.0;
+const MAX_CACHED_PATTERN_TILES: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct PatternTileKey {
     pattern: GlassBackgroundPattern,
     is_light: bool,
+    pitch_px: u32,
+    tile_cells: u32,
     scale_hundredths: u16,
 }
 
 static PATTERN_TILE_CACHE: OnceLock<Mutex<HashMap<PatternTileKey, Arc<RenderImage>>>> =
     OnceLock::new();
 
-pub(crate) fn pattern_tile_metrics(scale: f32) -> (u32, u32, f32) {
+pub(crate) fn pattern_tile_metrics(grid_size: f32, scale: f32) -> (u32, u32, u32, f32) {
     let scale = scale.max(1.0);
-    let pitch_px = (GLASS_PATTERN_PITCH * scale).round().max(4.0) as u32;
-    let tile_px = pitch_px * PATTERN_TILE_CELLS;
+    let clamped_grid = grid_size.clamp(MIN_GLASS_PATTERN_GRID_SIZE, MAX_GLASS_PATTERN_GRID_SIZE);
+    let pitch_px = (clamped_grid * scale).round().max(4.0) as u32;
+    let tile_cells = (TARGET_TILE_LOGICAL_PX / clamped_grid)
+        .round()
+        .clamp(2.0, 16.0) as u32;
+    let tile_px = pitch_px * tile_cells;
     let tile_logical = tile_px as f32 / scale;
-    (pitch_px, tile_px, tile_logical)
+    (pitch_px, tile_cells, tile_px, tile_logical)
 }
 
 pub(crate) fn rasterize_pattern_tile_rgba(
     pattern: GlassBackgroundPattern,
     is_light: bool,
+    grid_size: f32,
     scale: f32,
 ) -> (u32, Vec<u8>) {
-    let (pitch_px, tile_px, _) = pattern_tile_metrics(scale);
+    let (pitch_px, tile_cells, tile_px, _) = pattern_tile_metrics(grid_size, scale);
     let (r, g, b) = if is_light {
         (20u8, 28u8, 44u8)
     } else {
@@ -57,12 +67,12 @@ pub(crate) fn rasterize_pattern_tile_rgba(
             let reach = (dot_radius + 1.5).ceil() as i32;
             let max_i = tile_px as i32 - 1;
 
-            for cy in 0..PATTERN_TILE_CELLS {
+            for cy in 0..tile_cells {
                 let center_y = (cy as f32 + 0.5) * pitch_px as f32;
                 let y0 = (center_y.floor() as i32 - reach).clamp(0, max_i);
                 let y1 = (center_y.ceil() as i32 + reach).clamp(0, max_i);
 
-                for cx in 0..PATTERN_TILE_CELLS {
+                for cx in 0..tile_cells {
                     let center_x = (cx as f32 + 0.5) * pitch_px as f32;
                     let x0 = (center_x.floor() as i32 - reach).clamp(0, max_i);
                     let x1 = (center_x.ceil() as i32 + reach).clamp(0, max_i);
@@ -86,7 +96,7 @@ pub(crate) fn rasterize_pattern_tile_rgba(
         }
         GlassBackgroundPattern::Squared => {
             let line_w_px = (1.0 * scale.max(1.0)).floor().max(1.0) as u32;
-            for i in 0..PATTERN_TILE_CELLS {
+            for i in 0..tile_cells {
                 let center = i * pitch_px + pitch_px / 2;
                 let start = center.saturating_sub(line_w_px / 2);
                 let end = (start + line_w_px).min(tile_px);
@@ -190,14 +200,17 @@ pub(crate) fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
 fn get_or_build_pattern_tile(
     pattern: GlassBackgroundPattern,
     is_light: bool,
+    grid_size: f32,
     scale: f32,
     svg_renderer: SvgRenderer,
 ) -> Option<(Arc<RenderImage>, f32)> {
     let scale = scale.max(1.0);
-    let (_, _, tile_logical) = pattern_tile_metrics(scale);
+    let (pitch_px, tile_cells, _, tile_logical) = pattern_tile_metrics(grid_size, scale);
     let key = PatternTileKey {
         pattern,
         is_light,
+        pitch_px,
+        tile_cells,
         scale_hundredths: (scale * 100.0).round() as u16,
     };
     let cache = PATTERN_TILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -207,7 +220,7 @@ fn get_or_build_pattern_tile(
         return Some((img.clone(), tile_logical));
     }
 
-    let (tile_px, rgba) = rasterize_pattern_tile_rgba(pattern, is_light, scale);
+    let (tile_px, rgba) = rasterize_pattern_tile_rgba(pattern, is_light, grid_size, scale);
     let png = encode_rgba_png(tile_px, tile_px, &rgba);
     let img = Image::from_bytes(ImageFormat::Png, png)
         .to_image_data(svg_renderer)
@@ -226,54 +239,63 @@ fn get_or_build_pattern_tile(
 pub fn glass_background_pattern_layer(style: &GlassStyle) -> impl IntoElement {
     let pattern = style.pattern;
     let is_light = style.is_light();
+    let grid_size = style.pattern_grid_size;
     let alpha = style.pattern_color().a.clamp(0.0, 1.0);
 
-    canvas(
-        move |_, _, _| {},
-        move |rect, _, window, cx| {
-            if pattern == GlassBackgroundPattern::None || alpha <= 0.0 {
-                return;
-            }
-            let width = f32::from(rect.size.width);
-            let height = f32::from(rect.size.height);
-            if width <= 0.0 || height <= 0.0 {
-                return;
-            }
+    div()
+        .absolute()
+        .inset_0()
+        .opacity(alpha)
+        .child(
+            canvas(
+                move |_, _, _| {},
+                move |rect, _, window, cx| {
+                    if pattern == GlassBackgroundPattern::None || alpha <= 0.0 {
+                        return;
+                    }
+                    let width = f32::from(rect.size.width);
+                    let height = f32::from(rect.size.height);
+                    if width <= 0.0 || height <= 0.0 {
+                        return;
+                    }
 
-            let scale = window.scale_factor().max(1.0);
-            let Some((tile, tile_logical)) =
-                get_or_build_pattern_tile(pattern, is_light, scale, cx.svg_renderer())
-            else {
-                return;
-            };
-            let cols = (width / tile_logical).ceil().max(1.0) as usize;
-            let rows = (height / tile_logical).ceil().max(1.0) as usize;
-            let origin_x = f32::from(rect.left());
-            let origin_y = f32::from(rect.top());
+                    let scale = window.scale_factor().max(1.0);
+                    let Some((tile, tile_logical)) = get_or_build_pattern_tile(
+                        pattern,
+                        is_light,
+                        grid_size,
+                        scale,
+                        cx.svg_renderer(),
+                    ) else {
+                        return;
+                    };
+                    let cols = (width / tile_logical).ceil().max(1.0) as usize;
+                    let rows = (height / tile_logical).ceil().max(1.0) as usize;
+                    let origin_x = f32::from(rect.left());
+                    let origin_y = f32::from(rect.top());
 
-            for row in 0..rows {
-                let y = origin_y + row as f32 * tile_logical;
-                for col in 0..cols {
-                    let x = origin_x + col as f32 * tile_logical;
-                    let tile_bounds = Bounds::new(
-                        point(px(x), px(y)),
-                        size(px(tile_logical), px(tile_logical)),
-                    );
-                    let _ = window.paint_image(
-                        rect,
-                        tile_bounds,
-                        px(0.0).into(),
-                        tile.clone(),
-                        0,
-                        false,
-                    );
-                }
-            }
-        },
-    )
-    .absolute()
-    .inset_0()
-    .opacity(alpha)
+                    for row in 0..rows {
+                        let y = origin_y + row as f32 * tile_logical;
+                        for col in 0..cols {
+                            let x = origin_x + col as f32 * tile_logical;
+                            let tile_bounds = Bounds::new(
+                                point(px(x), px(y)),
+                                size(px(tile_logical), px(tile_logical)),
+                            );
+                            let _ = window.paint_image(
+                                rect,
+                                tile_bounds,
+                                px(0.0).into(),
+                                tile.clone(),
+                                0,
+                                false,
+                            );
+                        }
+                    }
+                },
+            )
+            .size_full(),
+        )
 }
 
 /// Builds frameless transparent GPUI `WindowOptions` compatible with Windows 11 DWM Acrylic.
@@ -322,8 +344,8 @@ pub fn glass_surface_container(style: &GlassStyle) -> Div {
 #[cfg(test)]
 mod tests {
     use super::{
-        GlassBackgroundPattern, GLASS_PATTERN_PITCH, PATTERN_TILE_CELLS, encode_rgba_png,
-        pattern_tile_metrics, rasterize_pattern_tile_rgba,
+        GLASS_PATTERN_PITCH, GlassBackgroundPattern, encode_rgba_png, pattern_tile_metrics,
+        rasterize_pattern_tile_rgba,
     };
 
     #[inline]
@@ -340,38 +362,47 @@ mod tests {
     }
 
     #[test]
-    fn test_pattern_tile_metrics_uniform_across_scales() {
-        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
-            let (pitch_px, tile_px, tile_logical) = pattern_tile_metrics(scale);
-            assert_eq!(pitch_px, (GLASS_PATTERN_PITCH * scale).round() as u32);
-            assert_eq!(tile_px, pitch_px * PATTERN_TILE_CELLS);
-            assert!((tile_logical * scale - tile_px as f32).abs() < 1e-3);
+    fn test_pattern_tile_metrics_uniform_across_scales_and_grid_sizes() {
+        for grid_size in [8.0_f32, 12.0, GLASS_PATTERN_PITCH, 32.0, 64.0] {
+            for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+                let (pitch_px, tile_cells, tile_px, tile_logical) =
+                    pattern_tile_metrics(grid_size, scale);
+                assert_eq!(pitch_px, (grid_size * scale).round() as u32);
+                assert!((2..=16).contains(&tile_cells));
+                assert_eq!(tile_px, pitch_px * tile_cells);
+                assert!((tile_logical * scale - tile_px as f32).abs() < 1e-3);
+            }
         }
+        let (_, default_cells, _, _) = pattern_tile_metrics(GLASS_PATTERN_PITCH, 1.0);
+        assert_eq!(default_cells, 8);
     }
 
     #[test]
     fn test_rasterize_dotted_and_squared_tiles_crisp_and_fringe_free() {
-        let (pitch_px, tile_px, _) = pattern_tile_metrics(1.0);
-        let (dotted_size, dotted) =
-            rasterize_pattern_tile_rgba(GlassBackgroundPattern::Dotted, false, 1.0);
-        assert_eq!(dotted_size, tile_px);
-        assert_eq!(dotted.len(), (tile_px as usize) * (tile_px as usize) * 4);
-        for px in dotted.chunks_exact(4) {
-            assert_eq!((px[0], px[1], px[2]), (232, 240, 255));
-        }
-        let dot_center = ((pitch_px / 2) as usize * (tile_px as usize) + (pitch_px / 2) as usize) * 4;
-        assert!(dotted[dot_center + 3] > 200);
-        assert_eq!(dotted[3], 0);
+        for grid_size in [8.0_f32, GLASS_PATTERN_PITCH, 32.0, 64.0] {
+            let (pitch_px, _, tile_px, _) = pattern_tile_metrics(grid_size, 1.0);
+            let (dotted_size, dotted) =
+                rasterize_pattern_tile_rgba(GlassBackgroundPattern::Dotted, false, grid_size, 1.0);
+            assert_eq!(dotted_size, tile_px);
+            assert_eq!(dotted.len(), (tile_px as usize) * (tile_px as usize) * 4);
+            for px in dotted.chunks_exact(4) {
+                assert_eq!((px[0], px[1], px[2]), (232, 240, 255));
+            }
+            let dot_center =
+                ((pitch_px / 2) as usize * (tile_px as usize) + (pitch_px / 2) as usize) * 4;
+            assert!(dotted[dot_center + 3] > 200);
+            assert_eq!(dotted[3], 0);
 
-        let (sq_size, squared) =
-            rasterize_pattern_tile_rgba(GlassBackgroundPattern::Squared, true, 1.0);
-        assert_eq!(sq_size, tile_px);
-        for px in squared.chunks_exact(4) {
-            assert_eq!((px[0], px[1], px[2]), (20, 28, 44));
+            let (sq_size, squared) =
+                rasterize_pattern_tile_rgba(GlassBackgroundPattern::Squared, true, grid_size, 1.0);
+            assert_eq!(sq_size, tile_px);
+            for px in squared.chunks_exact(4) {
+                assert_eq!((px[0], px[1], px[2]), (20, 28, 44));
+            }
+            let line_px = ((pitch_px / 2) as usize * (tile_px as usize)) * 4;
+            assert_eq!(squared[line_px + 3], 255);
+            assert_eq!(squared[3], 0);
         }
-        let line_px = ((pitch_px / 2) as usize * (tile_px as usize)) * 4;
-        assert_eq!(squared[line_px + 3], 255);
-        assert_eq!(squared[3], 0);
     }
 
     #[test]

@@ -3,6 +3,12 @@ use gpui::{Hsla, Rgba};
 
 /// Matches Windows 11 `DWMWCP_ROUND` window corner curvature so the GPUI glass fill aligns cleanly with DWM Acrylic.
 pub const DEFAULT_GLASS_CORNER_RADIUS: f32 = 9.0;
+pub const DEFAULT_GLASS_PATTERN_OPACITY: f32 = 0.30;
+pub const MIN_GLASS_PATTERN_OPACITY: f32 = 0.05;
+pub const MAX_GLASS_PATTERN_OPACITY: f32 = 1.0;
+pub const DEFAULT_GLASS_PATTERN_GRID_SIZE: f32 = 20.0;
+pub const MIN_GLASS_PATTERN_GRID_SIZE: f32 = 8.0;
+pub const MAX_GLASS_PATTERN_GRID_SIZE: f32 = 64.0;
 
 #[inline]
 pub fn rgb_u8(r: u8, g: u8, b: u8) -> Hsla {
@@ -127,6 +133,8 @@ pub struct GlassStyle {
     pub windows_is_light: bool,
     pub corner_radius: f32,
     pub pattern: GlassBackgroundPattern,
+    pub pattern_opacity: f32,
+    pub pattern_grid_size: f32,
 }
 
 impl Default for GlassStyle {
@@ -144,6 +152,8 @@ impl GlassStyle {
             windows_is_light,
             corner_radius: DEFAULT_GLASS_CORNER_RADIUS,
             pattern: GlassBackgroundPattern::None,
+            pattern_opacity: DEFAULT_GLASS_PATTERN_OPACITY,
+            pattern_grid_size: DEFAULT_GLASS_PATTERN_GRID_SIZE,
         }
     }
 
@@ -164,6 +174,18 @@ impl GlassStyle {
 
     pub fn with_pattern(mut self, pattern: GlassBackgroundPattern) -> Self {
         self.pattern = pattern;
+        self
+    }
+
+    pub fn with_pattern_opacity(mut self, pattern_opacity: f32) -> Self {
+        self.pattern_opacity =
+            pattern_opacity.clamp(MIN_GLASS_PATTERN_OPACITY, MAX_GLASS_PATTERN_OPACITY);
+        self
+    }
+
+    pub fn with_pattern_grid_size(mut self, pattern_grid_size: f32) -> Self {
+        self.pattern_grid_size =
+            pattern_grid_size.clamp(MIN_GLASS_PATTERN_GRID_SIZE, MAX_GLASS_PATTERN_GRID_SIZE);
         self
     }
 
@@ -193,29 +215,34 @@ impl GlassStyle {
 
     pub fn pattern_color(&self) -> Hsla {
         let op_scale = 0.65 + 0.35 * self.opacity.clamp(0.05, 1.0);
+        let user_opacity = self
+            .pattern_opacity
+            .clamp(MIN_GLASS_PATTERN_OPACITY, MAX_GLASS_PATTERN_OPACITY);
         let (r, g, b) = if self.is_light() {
             (20, 28, 44)
         } else {
             (232, 240, 255)
         };
-        let base_alpha = match self.pattern {
+        let max_alpha = match self.pattern {
             GlassBackgroundPattern::Dotted => {
                 if self.is_light() {
-                    50.0
+                    165.0
                 } else {
-                    44.0
+                    145.0
                 }
             }
             GlassBackgroundPattern::Squared => {
                 if self.is_light() {
-                    26.0
+                    95.0
                 } else {
-                    22.0
+                    82.0
                 }
             }
             GlassBackgroundPattern::None => 0.0,
         };
-        let alpha = (base_alpha * op_scale).round().clamp(0.0, 255.0) as u8;
+        let alpha = (max_alpha * user_opacity * op_scale)
+            .round()
+            .clamp(0.0, 255.0) as u8;
         rgba_u8(r, g, b, alpha)
     }
 
@@ -431,13 +458,46 @@ mod tests {
     fn test_glass_background_pattern_color() {
         let plain = GlassStyle::new(GlassTintPreset::Dark, 0.5, false);
         assert_eq!(plain.pattern, GlassBackgroundPattern::None);
+        assert_eq!(plain.pattern_opacity, DEFAULT_GLASS_PATTERN_OPACITY);
+        assert_eq!(plain.pattern_grid_size, DEFAULT_GLASS_PATTERN_GRID_SIZE);
         assert_eq!(plain.pattern_color().a, 0.0);
 
-        let dotted = plain.with_pattern(GlassBackgroundPattern::Dotted);
-        assert!(dotted.pattern_color().a > 0.0);
+        let clamped_low = plain
+            .with_pattern_opacity(0.0)
+            .with_pattern_grid_size(2.0);
+        assert_eq!(clamped_low.pattern_opacity, MIN_GLASS_PATTERN_OPACITY);
+        assert_eq!(clamped_low.pattern_grid_size, MIN_GLASS_PATTERN_GRID_SIZE);
 
-        let squared = plain.with_pattern(GlassBackgroundPattern::Squared);
-        assert!(squared.pattern_color().a > 0.0);
+        let clamped_high = plain
+            .with_pattern_opacity(2.5)
+            .with_pattern_grid_size(120.0);
+        assert_eq!(clamped_high.pattern_opacity, MAX_GLASS_PATTERN_OPACITY);
+        assert_eq!(clamped_high.pattern_grid_size, MAX_GLASS_PATTERN_GRID_SIZE);
+
+        for is_light in [false, true] {
+            let base = GlassStyle::new(GlassTintPreset::Dark, 0.5, false)
+                .with_custom_tint_rgb(if is_light { Some([240, 244, 250]) } else { None });
+            for pattern in [GlassBackgroundPattern::Dotted, GlassBackgroundPattern::Squared] {
+                let low_a = base
+                    .with_pattern(pattern)
+                    .with_pattern_opacity(MIN_GLASS_PATTERN_OPACITY)
+                    .pattern_color()
+                    .a;
+                let def_a = base
+                    .with_pattern(pattern)
+                    .with_pattern_opacity(DEFAULT_GLASS_PATTERN_OPACITY)
+                    .pattern_color()
+                    .a;
+                let high_a = base
+                    .with_pattern(pattern)
+                    .with_pattern_opacity(MAX_GLASS_PATTERN_OPACITY)
+                    .pattern_color()
+                    .a;
+                assert!(low_a > 0.0);
+                assert!(def_a > low_a);
+                assert!(high_a > def_a);
+            }
+        }
     }
 
     #[test]

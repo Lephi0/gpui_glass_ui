@@ -33,6 +33,8 @@ pub use hotkey_hook::{
 pub use style::{
     is_light_rgb, rgb_u8, rgba_u8, with_alpha, BackgroundMode, GlassBackgroundPattern, GlassPalette,
     GlassStyle, GlassTintPreset, GlassWindowBackdrop, DEFAULT_GLASS_CORNER_RADIUS,
+    DEFAULT_GLASS_PATTERN_GRID_SIZE, DEFAULT_GLASS_PATTERN_OPACITY, MAX_GLASS_PATTERN_GRID_SIZE,
+    MAX_GLASS_PATTERN_OPACITY, MIN_GLASS_PATTERN_GRID_SIZE, MIN_GLASS_PATTERN_OPACITY,
 };
 pub use window::{
     glass_background_pattern_layer, glass_surface_container, glass_window_options,
