@@ -326,6 +326,49 @@ pub fn glass_window_options(
     }
 }
 
+/// Builds frameless non-activating GPUI `WindowOptions` for floating Acrylic overlay popups.
+pub fn glass_overlay_window_options(_title: impl Into<String>, size_logical: Size<Pixels>) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds(
+            point(px(200.0), px(150.0)),
+            size_logical,
+        ))),
+        titlebar: None,
+        focus: false,
+        show: false,
+        kind: WindowKind::PopUp,
+        is_movable: false,
+        app_owns_titlebar_drag: false,
+        is_resizable: false,
+        is_minimizable: false,
+        window_min_size: Some(size(px(1.0), px(1.0))),
+        window_background: WindowBackgroundAppearance::Transparent,
+        ..Default::default()
+    }
+}
+
+/// Derives an overlay `GlassStyle` sharing the note's tint/material at slightly lower opacity
+/// and without a procedural background pattern so floating controls remain crisp.
+pub fn overlay_glass_style(style: &GlassStyle) -> GlassStyle {
+    let mut ov = *style;
+    ov.pattern = GlassBackgroundPattern::None;
+    ov.opacity = (style.opacity * 0.88).clamp(0.28, 0.82);
+    ov
+}
+
+/// Translucent glass surface container for floating Acrylic overlay windows.
+pub fn glass_overlay_surface_container(style: &GlassStyle) -> Div {
+    let ov = overlay_glass_style(style);
+    div()
+        .relative()
+        .size_full()
+        .flex()
+        .items_center()
+        .bg(ov.fill_color())
+        .rounded(px(ov.corner_radius))
+        .overflow_hidden()
+}
+
 /// Root translucent glass surface container styled with the current `GlassStyle` tint, pattern, and corner radius.
 pub fn glass_surface_container(style: &GlassStyle) -> Div {
     div()
@@ -344,9 +387,10 @@ pub fn glass_surface_container(style: &GlassStyle) -> Div {
 #[cfg(test)]
 mod tests {
     use super::{
-        GLASS_PATTERN_PITCH, GlassBackgroundPattern, encode_rgba_png, pattern_tile_metrics,
-        rasterize_pattern_tile_rgba,
+        GLASS_PATTERN_PITCH, GlassBackgroundPattern, encode_rgba_png, overlay_glass_style,
+        pattern_tile_metrics, rasterize_pattern_tile_rgba,
     };
+    use crate::style::{GlassStyle, GlassTintPreset};
 
     #[inline]
     fn chunk_crc32(chunk: &[u8]) -> u32 {
@@ -442,5 +486,23 @@ mod tests {
             pos = data_end + 4;
         }
         assert!(saw_idat && saw_iend && pos == png.len());
+    }
+
+    #[test]
+    fn test_overlay_glass_style_preserves_tint_strips_pattern_and_lowers_opacity() {
+        let base = GlassStyle::new(GlassTintPreset::Dark, 0.60, false)
+            .with_custom_tint_rgb(Some([32, 96, 168]))
+            .with_pattern(GlassBackgroundPattern::Dotted);
+        let ov = overlay_glass_style(&base);
+        assert_eq!(ov.pattern, GlassBackgroundPattern::None);
+        assert_eq!(ov.custom_tint_rgb, Some([32, 96, 168]));
+        assert_eq!(ov.is_light(), base.is_light());
+        assert!((ov.opacity - (0.60 * 0.88)).abs() < 1e-4);
+
+        let low = GlassStyle::new(GlassTintPreset::Light, 0.10, true);
+        assert!((overlay_glass_style(&low).opacity - 0.28).abs() < 1e-4);
+
+        let high = GlassStyle::new(GlassTintPreset::Light, 1.0, true);
+        assert!((overlay_glass_style(&high).opacity - 0.82).abs() < 1e-4);
     }
 }

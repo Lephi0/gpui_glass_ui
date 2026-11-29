@@ -40,18 +40,21 @@ use windows_sys::Win32::{
         },
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-            KEYEVENTF_KEYUP, SendInput, SetActiveWindow, SetFocus, VK_LWIN, VK_MENU, VK_RWIN,
+            KEYEVENTF_KEYUP, ReleaseCapture, SendInput, SetActiveWindow, SetFocus, VK_LWIN,
+            VK_MENU, VK_RWIN,
         },
         WindowsAndMessaging::{
             BeginDeferWindowPos, BringWindowToTop, CallWindowProcW, DefWindowProcW,
-            DeferWindowPos, EndDeferWindowPos, FindWindowExW, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC,
-            GetCursorPos, GetForegroundWindow, GetPropW, GetSystemMetrics, GetWindowLongPtrW,
-            GetWindowRect, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST,
-            IsWindowVisible, RemovePropW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW,
+            DeferWindowPos, EndDeferWindowPos, FindWindowExW, GWL_EXSTYLE, GWL_STYLE,
+            GWLP_HWNDPARENT, GWLP_WNDPROC, GetCursorPos, GetForegroundWindow, GetPropW,
+            GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+            HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, HTCAPTION, IsWindowVisible, MA_NOACTIVATE,
+            PostMessageW, RemovePropW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW,
             SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
             SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetPropW, SetWindowLongPtrW,
-            SetWindowPos, ShowWindow, ShowWindowAsync, WM_NCACTIVATE, WM_NCDESTROY, WNDPROC,
-            WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU,
+            SetWindowPos, ShowWindow, ShowWindowAsync, WM_MOUSEACTIVATE, WM_NCACTIVATE,
+            WM_NCDESTROY, WM_NCLBUTTONDOWN, WNDPROC, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU,
         },
     },
 };
@@ -72,6 +75,13 @@ const PROP_KEEP_ACTIVE: &[u16] = &[
     b'G' as u16, b'p' as u16, b'u' as u16, b'i' as u16, b'G' as u16, b'l' as u16, b'a' as u16,
     b's' as u16, b's' as u16, b'K' as u16, b'e' as u16, b'e' as u16, b'p' as u16, b'A' as u16,
     b'c' as u16, b't' as u16, b'i' as u16, b'v' as u16, b'e' as u16, 0,
+];
+
+#[cfg(windows)]
+const PROP_NO_ACTIVATE: &[u16] = &[
+    b'G' as u16, b'p' as u16, b'u' as u16, b'i' as u16, b'G' as u16, b'l' as u16, b'a' as u16,
+    b's' as u16, b's' as u16, b'N' as u16, b'o' as u16, b'A' as u16, b'c' as u16, b't' as u16,
+    b'i' as u16, b'v' as u16, b'a' as u16, b't' as u16, b'e' as u16, 0,
 ];
 
 #[cfg(windows)]
@@ -139,9 +149,14 @@ unsafe extern "system" fn glass_ncactivate_wndproc(
 
         if msg == WM_NCDESTROY {
             let _ = RemovePropW(hwnd, PROP_KEEP_ACTIVE.as_ptr());
+            let _ = RemovePropW(hwnd, PROP_NO_ACTIVATE.as_ptr());
             let _ = RemovePropW(hwnd, PROP_ORIG_WNDPROC.as_ptr());
             SetWindowLongPtrW(hwnd, GWLP_WNDPROC, orig);
             return CallWindowProcW(prev, hwnd, msg, wparam, lparam);
+        }
+
+        if msg == WM_MOUSEACTIVATE && !GetPropW(hwnd, PROP_NO_ACTIVATE.as_ptr()).is_null() {
+            return MA_NOACTIVATE as LRESULT;
         }
 
         if msg == WM_NCACTIVATE && !GetPropW(hwnd, PROP_KEEP_ACTIVE.as_ptr()).is_null() {
@@ -422,6 +437,11 @@ pub fn resize_window_px(hwnd_raw: Option<isize>, width_px: i32, height_px: i32) 
 
 /// Reads the current physical screen position `(left, top)` of the window directly via Win32 `GetWindowRect`.
 pub fn get_window_pos_px(hwnd_raw: Option<isize>) -> Option<[i32; 2]> {
+    get_window_rect_px(hwnd_raw).map(|r| [r[0], r[1]])
+}
+
+/// Reads the physical screen bounds `[left, top, right, bottom]` of the window via Win32 `GetWindowRect`.
+pub fn get_window_rect_px(hwnd_raw: Option<isize>) -> Option<[i32; 4]> {
     #[cfg(windows)]
     if let Some(raw) = hwnd_raw {
         let hwnd = raw as HWND;
@@ -433,7 +453,7 @@ pub fn get_window_pos_px(hwnd_raw: Option<isize>) -> Option<[i32; 2]> {
                 bottom: 0,
             };
             if GetWindowRect(hwnd, &mut rect) != 0 && rect.left > -15000 && rect.top > -15000 {
-                return Some([rect.left, rect.top]);
+                return Some([rect.left, rect.top, rect.right, rect.bottom]);
             }
         }
     }
@@ -871,6 +891,93 @@ pub fn configure_tray_only_window(hwnd_raw: Option<isize>) {
 /// Disables Windows DWM open/close/restore transitions and configures tool-window extended style for popups.
 pub fn configure_popup_window(hwnd_raw: Option<isize>) {
     configure_tray_only_window(hwnd_raw);
+}
+
+/// Configures a non-activating floating overlay window (owned by `owner_hwnd`) that handles
+/// clicks without stealing focus from the owner window.
+pub fn configure_no_activate_overlay_window(hwnd_raw: Option<isize>, owner_hwnd: Option<isize>) {
+    configure_tray_only_window(hwnd_raw);
+    #[cfg(windows)]
+    if let Some(raw) = hwnd_raw {
+        let hwnd = raw as HWND;
+        unsafe {
+            if GetPropW(hwnd, PROP_ORIG_WNDPROC.as_ptr()).is_null() {
+                let cur = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+                let hook_ptr = glass_ncactivate_wndproc as *const () as isize;
+                if cur != 0 && cur != hook_ptr {
+                    let _ = SetPropW(hwnd, PROP_ORIG_WNDPROC.as_ptr(), cur as HANDLE);
+                    SetWindowLongPtrW(hwnd, GWLP_WNDPROC, hook_ptr);
+                }
+            }
+            let _ = SetPropW(hwnd, PROP_NO_ACTIVATE.as_ptr(), 1usize as HANDLE);
+
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let new_ex_style = (ex_style | (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) as isize)
+                & !(WS_EX_APPWINDOW as isize);
+            if new_ex_style != ex_style {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex_style);
+            }
+            if let Some(owner) = owner_hwnd {
+                SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, owner);
+            }
+            let _ = SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (hwnd_raw, owner_hwnd);
+}
+
+/// Shows and positions a non-activating floating overlay window in physical screen pixels.
+pub fn show_overlay_window_px_no_activate(
+    hwnd_raw: Option<isize>,
+    pos_px: [i32; 2],
+    size_px: [i32; 2],
+    always_on_top: bool,
+) {
+    #[cfg(windows)]
+    if let Some(raw) = hwnd_raw {
+        let hwnd = raw as HWND;
+        let insert_after = if always_on_top { HWND_TOPMOST } else { HWND_TOP };
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                insert_after,
+                pos_px[0],
+                pos_px[1],
+                size_px[0].max(1),
+                size_px[1].max(1),
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = (hwnd_raw, pos_px, size_px, always_on_top);
+}
+
+/// Starts a native Win32 caption-bar drag move on `hwnd_raw` from the current cursor position.
+pub fn begin_window_move_drag(hwnd_raw: Option<isize>) {
+    #[cfg(windows)]
+    if let Some(raw) = hwnd_raw {
+        let hwnd = raw as HWND;
+        unsafe {
+            let _ = ReleaseCapture();
+            let mut pt = POINT { x: 0, y: 0 };
+            if GetCursorPos(&mut pt) != 0 {
+                let lparam = (((pt.y as u16) as usize) << 16) | ((pt.x as u16) as usize);
+                let _ = PostMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION as WPARAM, lparam as LPARAM);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = hwnd_raw;
 }
 
 /// Positions a native topmost popup window at exact physical screen coordinates.
@@ -1498,20 +1605,40 @@ pub(crate) fn encode_rgb_bmp_24(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> 
     out
 }
 
-/// Captures the monitor work area `[left, top, right, bottom]` in physical pixels, downscales and
-/// applies a 3-pass Gaussian-approximated Acrylic blur, and decodes it synchronously into a GPUI `RenderImage`.
-pub fn capture_blurred_work_area_image(
-    work_rect: [i32; 4],
-    svg_renderer: SvgRenderer,
-) -> Option<Arc<RenderImage>> {
-    #[cfg(windows)]
-    unsafe {
-        let work_w = (work_rect[2] - work_rect[0]).max(1);
-        let work_h = (work_rect[3] - work_rect[1]).max(1);
-        let scale = (work_w.max(work_h) as f32 / 480.0).max(1.0);
-        let dst_w = ((work_w as f32 / scale).round() as u32).max(16);
-        let dst_h = ((work_h as f32 / scale).round() as u32).max(16);
+/// Extracts a packed 24-bit RGB subrectangle `[x0..x0+crop_w, y0..y0+crop_h]` from `rgb`.
+pub(crate) fn crop_rgb_buffer(
+    rgb: &[u8],
+    width: usize,
+    height: usize,
+    x0: usize,
+    y0: usize,
+    crop_w: usize,
+    crop_h: usize,
+) -> Vec<u8> {
+    if width == 0 || height == 0 || crop_w == 0 || crop_h == 0 || rgb.len() != width * height * 3 {
+        return Vec::new();
+    }
+    let x0 = x0.min(width.saturating_sub(1));
+    let y0 = y0.min(height.saturating_sub(1));
+    let cw = crop_w.min(width - x0);
+    let ch = crop_h.min(height - y0);
+    let mut out = Vec::with_capacity(cw * ch * 3);
+    for y in y0..(y0 + ch) {
+        let row_start = (y * width + x0) * 3;
+        out.extend_from_slice(&rgb[row_start..row_start + cw * 3]);
+    }
+    out
+}
 
+#[cfg(windows)]
+fn capture_screen_rect_rgb(rect: [i32; 4], dst_w: u32, dst_h: u32) -> Option<Vec<u8>> {
+    let src_w = rect[2] - rect[0];
+    let src_h = rect[3] - rect[1];
+    if src_w <= 0 || src_h <= 0 || dst_w == 0 || dst_h == 0 {
+        return None;
+    }
+
+    unsafe {
         let screen_dc = GetDC(std::ptr::null_mut());
         if screen_dc.is_null() {
             return None;
@@ -1537,10 +1664,10 @@ pub fn capture_blurred_work_area_image(
             dst_w as i32,
             dst_h as i32,
             screen_dc,
-            work_rect[0],
-            work_rect[1],
-            work_w,
-            work_h,
+            rect[0],
+            rect[1],
+            src_w,
+            src_h,
             SRCCOPY,
         ) != 0;
 
@@ -1589,7 +1716,79 @@ pub fn capture_blurred_work_area_image(
             rgb.push(chunk[1]);
             rgb.push(chunk[0]);
         }
+        Some(rgb)
+    }
+}
 
+/// Captures `capture_rect` `[left, top, right, bottom]` in physical screen pixels, applies a
+/// 3-pass Acrylic blur + finish, crops to `crop_rect` to avoid edge seams, and decodes to a `RenderImage`.
+pub fn capture_blurred_region_image(
+    capture_rect: [i32; 4],
+    crop_rect: [i32; 4],
+    scale_factor: f32,
+    blur_radius: usize,
+    svg_renderer: SvgRenderer,
+) -> Option<Arc<RenderImage>> {
+    #[cfg(windows)]
+    {
+        let cap_w = capture_rect[2] - capture_rect[0];
+        let cap_h = capture_rect[3] - capture_rect[1];
+        if cap_w < 4 || cap_h < 4 {
+            return None;
+        }
+
+        let cl = crop_rect[0].clamp(capture_rect[0], capture_rect[2] - 1);
+        let ct = crop_rect[1].clamp(capture_rect[1], capture_rect[3] - 1);
+        let cr = crop_rect[2].clamp(cl + 1, capture_rect[2]);
+        let cb = crop_rect[3].clamp(ct + 1, capture_rect[3]);
+
+        let downscale = (scale_factor.max(1.0) * 1.5).max(cap_w as f32 / 360.0);
+        let dst_w = ((cap_w as f32 / downscale).round() as u32).max(8);
+        let dst_h = ((cap_h as f32 / downscale).round() as u32).max(8);
+
+        let mut rgb = capture_screen_rect_rgb(capture_rect, dst_w, dst_h)?;
+        box_blur_rgb_3pass(&mut rgb, dst_w as usize, dst_h as usize, blur_radius.max(1));
+        apply_acrylic_backdrop_finish(&mut rgb, dst_w as usize, dst_h as usize);
+
+        let dw = dst_w as usize;
+        let dh = dst_h as usize;
+        let x0 = ((((cl - capture_rect[0]) as f32 / cap_w as f32) * dst_w as f32).round() as usize)
+            .min(dw - 1);
+        let y0 = ((((ct - capture_rect[1]) as f32 / cap_h as f32) * dst_h as f32).round() as usize)
+            .min(dh - 1);
+        let x1 = (((cr - capture_rect[0]) as f32 / cap_w as f32) * dst_w as f32).round() as usize;
+        let y1 = (((cb - capture_rect[1]) as f32 / cap_h as f32) * dst_h as f32).round() as usize;
+        let crop_w = x1.saturating_sub(x0).max(1).min(dw - x0);
+        let crop_h = y1.saturating_sub(y0).max(1).min(dh - y0);
+
+        let cropped = crop_rgb_buffer(&rgb, dw, dh, x0, y0, crop_w, crop_h);
+        let bmp = encode_rgb_bmp_24(crop_w as u32, crop_h as u32, &cropped);
+        Image::from_bytes(ImageFormat::Bmp, bmp)
+            .to_image_data(svg_renderer)
+            .ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (capture_rect, crop_rect, scale_factor, blur_radius, svg_renderer);
+        None
+    }
+}
+
+/// Captures the monitor work area `[left, top, right, bottom]` in physical pixels, downscales and
+/// applies a 3-pass Gaussian-approximated Acrylic blur, and decodes it synchronously into a GPUI `RenderImage`.
+pub fn capture_blurred_work_area_image(
+    work_rect: [i32; 4],
+    svg_renderer: SvgRenderer,
+) -> Option<Arc<RenderImage>> {
+    #[cfg(windows)]
+    {
+        let work_w = (work_rect[2] - work_rect[0]).max(1);
+        let work_h = (work_rect[3] - work_rect[1]).max(1);
+        let scale = (work_w.max(work_h) as f32 / 480.0).max(1.0);
+        let dst_w = ((work_w as f32 / scale).round() as u32).max(16);
+        let dst_h = ((work_h as f32 / scale).round() as u32).max(16);
+
+        let mut rgb = capture_screen_rect_rgb(work_rect, dst_w, dst_h)?;
         box_blur_rgb_3pass(&mut rgb, dst_w as usize, dst_h as usize, 10);
         apply_acrylic_backdrop_finish(&mut rgb, dst_w as usize, dst_h as usize);
         let bmp = encode_rgb_bmp_24(dst_w, dst_h, &rgb);
@@ -1608,7 +1807,8 @@ pub fn capture_blurred_work_area_image(
 mod tests {
     use super::{
         apply_acrylic_backdrop_finish, box_blur_rgb_3pass, clamp_rect_to_work_area,
-        compute_overlay_rect_in_work_area, encode_rgb_bmp_24, resolve_window_pos_in_work_area,
+        compute_overlay_rect_in_work_area, crop_rgb_buffer, encode_rgb_bmp_24,
+        resolve_window_pos_in_work_area,
     };
 
     #[test]
@@ -1754,5 +1954,25 @@ mod tests {
             compute_overlay_rect_in_work_area([100, 50, 900, 650], 0.72, 0.70, [680, 440], 24);
         assert_eq!(size_small, [680, 440]);
         assert_eq!(pos_small, [100 + (800 - 680) / 2, 50 + (600 - 440) / 2]);
+    }
+
+    #[test]
+    fn test_crop_rgb_buffer_extracts_exact_subrect() {
+        let mut src = Vec::with_capacity(4 * 3 * 3);
+        for y in 0u8..3 {
+            for x in 0u8..4 {
+                src.extend_from_slice(&[x * 10 + y, y * 20, x + y]);
+            }
+        }
+        let cropped = crop_rgb_buffer(&src, 4, 3, 1, 1, 2, 2);
+        assert_eq!(cropped.len(), 2 * 2 * 3);
+        // Row 1, col 1..3 => (1,1), (2,1)
+        assert_eq!(&cropped[0..3], &[11, 20, 2]);
+        assert_eq!(&cropped[3..6], &[21, 20, 3]);
+        // Row 2, col 1..3 => (1,2), (2,2)
+        assert_eq!(&cropped[6..9], &[12, 40, 3]);
+        assert_eq!(&cropped[9..12], &[22, 40, 4]);
+
+        assert!(crop_rgb_buffer(&src, 4, 3, 0, 0, 0, 2).is_empty());
     }
 }

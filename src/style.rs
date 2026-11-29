@@ -1,5 +1,5 @@
 use crate::dwm::sync_window_blur;
-use gpui::{Hsla, Rgba};
+use gpui::{Background, Hsla, Rgba, linear_color_stop, linear_gradient};
 
 /// Matches Windows 11 `DWMWCP_ROUND` window corner curvature so the GPUI glass fill aligns cleanly with DWM Acrylic.
 pub const DEFAULT_GLASS_CORNER_RADIUS: f32 = 9.0;
@@ -247,8 +247,23 @@ impl GlassStyle {
     }
 
     pub fn palette(&self) -> GlassPalette {
-        GlassPalette::for_theme(self.is_light())
+        let base = GlassPalette::for_theme(self.is_light());
+        if let Some(rgb) = self.custom_tint_rgb {
+            base.with_custom_tint(rgb)
+        } else {
+            base
+        }
     }
+}
+
+fn blend_rgb(base: [u8; 3], tint: [u8; 3], tint_weight: f32) -> [u8; 3] {
+    let w = tint_weight.clamp(0.0, 1.0);
+    let inv = 1.0 - w;
+    [
+        (f32::from(base[0]) * inv + f32::from(tint[0]) * w).round() as u8,
+        (f32::from(base[1]) * inv + f32::from(tint[1]) * w).round() as u8,
+        (f32::from(base[2]) * inv + f32::from(tint[2]) * w).round() as u8,
+    ]
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -286,6 +301,9 @@ pub struct GlassPalette {
     pub link_text: Hsla,
     pub math_badge_fill: Hsla,
     pub math_badge_text: Hsla,
+    pub overlay_bg_top: Hsla,
+    pub overlay_bg_bottom: Hsla,
+    pub overlay_stroke: Hsla,
     pub toast_bg: Hsla,
 }
 
@@ -296,6 +314,29 @@ impl GlassPalette {
         } else {
             [66, 136, 248]
         }
+    }
+
+    pub fn overlay_fill(&self, alpha_scale: f32) -> Background {
+        linear_gradient(
+            180.0,
+            linear_color_stop(with_alpha(self.overlay_bg_top, alpha_scale), 0.0),
+            linear_color_stop(with_alpha(self.overlay_bg_bottom, alpha_scale), 1.0),
+        )
+    }
+
+    pub fn with_custom_tint(mut self, rgb: [u8; 3]) -> Self {
+        let (base_top, base_bottom, base_toast, a_top, a_bottom, a_toast) = if self.is_light {
+            ([250, 252, 255], [238, 244, 252], [244, 248, 255], 204, 186, 196)
+        } else {
+            ([30, 35, 48], [16, 20, 30], [20, 24, 34], 200, 182, 192)
+        };
+        let top = blend_rgb(base_top, rgb, 0.45);
+        let bot = blend_rgb(base_bottom, rgb, 0.45);
+        let toast = blend_rgb(base_toast, rgb, 0.45);
+        self.overlay_bg_top = rgba_u8(top[0], top[1], top[2], a_top);
+        self.overlay_bg_bottom = rgba_u8(bot[0], bot[1], bot[2], a_bottom);
+        self.toast_bg = rgba_u8(toast[0], toast[1], toast[2], a_toast);
+        self
     }
 
     pub fn for_theme(is_light: bool) -> Self {
@@ -334,7 +375,10 @@ impl GlassPalette {
                 link_text: rgb_u8(26, 98, 216),
                 math_badge_fill: rgba_u8(36, 108, 232, 26),
                 math_badge_text: rgb_u8(24, 88, 198),
-                toast_bg: rgba_u8(245, 248, 255, 232),
+                overlay_bg_top: rgba_u8(250, 252, 255, 204),
+                overlay_bg_bottom: rgba_u8(238, 244, 252, 186),
+                overlay_stroke: rgba_u8(20, 32, 56, 34),
+                toast_bg: rgba_u8(244, 248, 255, 196),
             }
         } else {
             Self {
@@ -371,7 +415,10 @@ impl GlassPalette {
                 link_text: rgb_u8(112, 176, 255),
                 math_badge_fill: rgba_u8(66, 136, 248, 38),
                 math_badge_text: rgb_u8(154, 202, 255),
-                toast_bg: rgba_u8(22, 26, 36, 232),
+                overlay_bg_top: rgba_u8(30, 35, 48, 200),
+                overlay_bg_bottom: rgba_u8(16, 20, 30, 182),
+                overlay_stroke: rgba_u8(220, 232, 255, 28),
+                toast_bg: rgba_u8(20, 24, 34, 192),
             }
         }
     }
@@ -538,8 +585,34 @@ mod tests {
         assert_ne!(light.math_badge_text, dark.math_badge_text);
         assert_ne!(light.icon_button_hover_fill, dark.icon_button_hover_fill);
         assert_ne!(light.icon_button_pressed_fill, dark.icon_button_pressed_fill);
+        assert_ne!(light.overlay_bg_top, dark.overlay_bg_top);
+        assert_ne!(light.overlay_bg_bottom, dark.overlay_bg_bottom);
+        assert_ne!(light.overlay_stroke, dark.overlay_stroke);
         assert!(light.icon_button_pressed_fill.a > light.icon_button_hover_fill.a);
         assert!(dark.icon_button_pressed_fill.a > dark.icon_button_hover_fill.a);
+        for c in [
+            light.overlay_bg_top,
+            light.overlay_bg_bottom,
+            light.toast_bg,
+            dark.overlay_bg_top,
+            dark.overlay_bg_bottom,
+            dark.toast_bg,
+        ] {
+            assert!((0.65..=0.85).contains(&c.a), "unexpected overlay alpha: {}", c.a);
+        }
+    }
+
+    #[test]
+    fn test_glass_style_custom_tint_palette_harmonization() {
+        let base_dark = GlassStyle::new(GlassTintPreset::Dark, 0.56, false);
+        let tinted_dark = base_dark.with_custom_tint_rgb(Some([32, 96, 168]));
+        let base_p = base_dark.palette();
+        let tinted_p = tinted_dark.palette();
+        assert_ne!(base_p.overlay_bg_top, tinted_p.overlay_bg_top);
+        assert_ne!(base_p.overlay_bg_bottom, tinted_p.overlay_bg_bottom);
+        assert_ne!(base_p.toast_bg, tinted_p.toast_bg);
+        assert!((base_p.overlay_bg_top.a - tinted_p.overlay_bg_top.a).abs() < 1e-4);
+        assert!((base_p.overlay_bg_bottom.a - tinted_p.overlay_bg_bottom.a).abs() < 1e-4);
     }
 
     #[test]

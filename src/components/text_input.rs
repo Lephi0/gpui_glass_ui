@@ -5,8 +5,8 @@ use gpui::{
     Entity, EntityInputHandler, FocusHandle, Focusable, GlobalElementId, InteractiveElement,
     IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PaintQuad, ParentElement, Pixels, Point, Render, ShapedLine, SharedString,
-    Style, Styled, TextRun, UTF16Selection, UnderlineStyle, Window, div, fill, point, px, relative,
-    size,
+    Style, Styled, Subscription, TextRun, UTF16Selection, UnderlineStyle, Window, div, fill,
+    point, prelude::FluentBuilder as _, px, relative, size,
 };
 use std::cell::Cell;
 use std::ops::Range;
@@ -25,8 +25,17 @@ pub struct GlassTextInput {
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
+    borderless: bool,
+    font_size: f32,
+    select_all_on_focus: bool,
     on_change: Option<Rc<dyn Fn(&str, &mut Window, &mut App)>>,
     on_submit: Option<Rc<dyn Fn(&str, &mut Window, &mut App)>>,
+    on_escape: Option<Rc<dyn Fn(&mut Window, &mut App) -> bool>>,
+    on_focus: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
+    on_blur: Option<Rc<dyn Fn(&str, &mut Window, &mut App)>>,
+    text_filter: Option<Rc<dyn Fn(&str, Range<usize>, &str) -> String>>,
+    focus_subscribed: bool,
+    focus_subscriptions: Vec<Subscription>,
 }
 
 impl GlassTextInput {
@@ -49,9 +58,33 @@ impl GlassTextInput {
             last_layout: None,
             last_bounds: None,
             is_selecting: false,
+            borderless: false,
+            font_size: 12.5,
+            select_all_on_focus: false,
             on_change: None,
             on_submit: None,
+            on_escape: None,
+            on_focus: None,
+            on_blur: None,
+            text_filter: None,
+            focus_subscribed: false,
+            focus_subscriptions: Vec::new(),
         }
+    }
+
+    pub fn borderless(mut self, borderless: bool) -> Self {
+        self.borderless = borderless;
+        self
+    }
+
+    pub fn font_size(mut self, font_size: f32) -> Self {
+        self.font_size = font_size.max(8.0);
+        self
+    }
+
+    pub fn select_all_on_focus(mut self, select_all_on_focus: bool) -> Self {
+        self.select_all_on_focus = select_all_on_focus;
+        self
     }
 
     pub fn on_change(
@@ -70,8 +103,56 @@ impl GlassTextInput {
         self
     }
 
+    pub fn on_escape(
+        mut self,
+        handler: impl Fn(&mut Window, &mut App) -> bool + 'static,
+    ) -> Self {
+        self.on_escape = Some(Rc::new(handler));
+        self
+    }
+
+    pub fn on_focus(
+        mut self,
+        handler: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_focus = Some(Rc::new(handler));
+        self
+    }
+
+    pub fn on_blur(
+        mut self,
+        handler: impl Fn(&str, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_blur = Some(Rc::new(handler));
+        self
+    }
+
+    pub fn text_filter(
+        mut self,
+        filter: impl Fn(&str, Range<usize>, &str) -> String + 'static,
+    ) -> Self {
+        self.text_filter = Some(Rc::new(filter));
+        self
+    }
+
     pub fn text(&self) -> &str {
         &self.content
+    }
+
+    pub fn is_focused(&self, window: &Window) -> bool {
+        self.focus_handle.is_focused(window)
+    }
+
+    pub fn select_all(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.selected_range = 0..self.content.len();
+        self.selection_reversed = false;
+        window.notify_text_selection_changed(&self.focus_handle);
+        cx.notify();
+    }
+
+    pub fn focus_and_select_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus_handle, cx);
+        self.select_all(window, cx);
     }
 
     pub fn set_text(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
@@ -206,8 +287,14 @@ impl GlassTextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.is_selecting = true;
+        let was_focused = self.focus_handle.is_focused(window);
         window.focus(&self.focus_handle, cx);
+        if !was_focused && self.select_all_on_focus && !self.content.is_empty() {
+            self.is_selecting = false;
+            self.select_all(window, cx);
+            return;
+        }
+        self.is_selecting = true;
         if event.modifiers.shift {
             self.select_to(self.index_for_mouse_position(event.position), window, cx);
         } else {
@@ -344,6 +431,13 @@ impl GlassTextInput {
                         cx.stop_propagation();
                     }
                 }
+                "escape" => {
+                    if let Some(ref cb) = self.on_escape
+                        && cb(window, cx)
+                    {
+                        cx.stop_propagation();
+                    }
+                }
                 _ => {}
             }
         }
@@ -430,7 +524,18 @@ impl EntityInputHandler for GlassTextInput {
             .or_else(|| self.marked_range.clone())
             .unwrap_or_else(|| self.selected_range.clone());
 
-        let clean = new_text.replace(['\r', '\n'], "");
+        let mut clean = new_text.replace(['\r', '\n'], "");
+        if let Some(ref filter) = self.text_filter {
+            clean = filter(&self.content, range.clone(), &clean);
+        }
+        if clean.is_empty() && range.is_empty() {
+            if self.marked_range.is_some() {
+                self.marked_range = None;
+                window.notify_text_input_changed(&self.focus_handle);
+                cx.notify();
+            }
+            return;
+        }
         self.content =
             self.content[0..range.start].to_owned() + &clean + &self.content[range.end..];
         let next_pos = range.start + clean.len();
@@ -456,7 +561,18 @@ impl EntityInputHandler for GlassTextInput {
             .or_else(|| self.marked_range.clone())
             .unwrap_or_else(|| self.selected_range.clone());
 
-        let clean = new_text.replace(['\r', '\n'], "");
+        let mut clean = new_text.replace(['\r', '\n'], "");
+        if let Some(ref filter) = self.text_filter {
+            clean = filter(&self.content, range.clone(), &clean);
+        }
+        if clean.is_empty() && range.is_empty() {
+            if self.marked_range.is_some() {
+                self.marked_range = None;
+                window.notify_text_input_changed(&self.focus_handle);
+                cx.notify();
+            }
+            return;
+        }
         self.content =
             self.content[0..range.start].to_owned() + &clean + &self.content[range.end..];
         self.marked_range = (!clean.is_empty()).then_some(range.start..range.start + clean.len());
@@ -512,22 +628,42 @@ impl EntityInputHandler for GlassTextInput {
 
 impl Render for GlassTextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.focus_subscribed && (self.on_focus.is_some() || self.on_blur.is_some()) {
+            self.focus_subscribed = true;
+            if let Some(on_focus) = self.on_focus.clone() {
+                self.focus_subscriptions
+                    .push(cx.on_focus(&self.focus_handle, window, move |_, window, cx| {
+                        on_focus(window, cx);
+                    }));
+            }
+            if let Some(on_blur) = self.on_blur.clone() {
+                self.focus_subscriptions
+                    .push(cx.on_blur(&self.focus_handle, window, move |this, window, cx| {
+                        on_blur(&this.content, window, cx);
+                    }));
+            }
+        }
+
         let p = self.palette.get();
         let focused = self.focus_handle.is_focused(window);
 
         div()
             .w_full()
-            .h(px(28.0))
-            .px(px(8.0))
             .flex()
             .items_center()
-            .rounded(px(7.0))
-            .bg(p.input_fill)
-            .border_1()
-            .border_color(if focused {
-                p.accent_fill
-            } else {
-                p.control_stroke
+            .overflow_hidden()
+            .when(self.borderless, |el| el.h_full())
+            .when(!self.borderless, |el| {
+                el.h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(7.0))
+                    .bg(p.input_fill)
+                    .border_1()
+                    .border_color(if focused {
+                        p.accent_fill
+                    } else {
+                        p.control_stroke
+                    })
             })
             .cursor(CursorStyle::IBeam)
             .track_focus(&self.focus_handle)
@@ -571,9 +707,10 @@ impl Element for GlassTextInputElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
+        let font_size = self.input.read(cx).font_size;
         let mut style = Style::default();
         style.size.width = relative(1.0).into();
-        style.size.height = px(18.0).into();
+        style.size.height = px((font_size + 4.5).ceil()).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -593,7 +730,7 @@ impl Element for GlassTextInputElement {
         let cursor = input.cursor_offset();
         let focused = input.focus_handle.is_focused(window);
         let font = ui_font(false);
-        let font_size = px(12.5);
+        let font_size = px(input.font_size);
 
         let (display_text, text_color) = if content.is_empty() {
             (input.placeholder.clone(), p.muted_text)

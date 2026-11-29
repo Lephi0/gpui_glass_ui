@@ -14,6 +14,8 @@ pub enum GlassIconKind {
     Hide,
     ChevronLeft,
     ChevronRight,
+    ChevronDown,
+    ChevronUp,
     Trash,
     Search,
     Undo,
@@ -198,6 +200,14 @@ impl RenderOnce for GlassIcon {
                     GlassIconKind::ChevronRight => {
                         stroke_line(window, pt(-2.8, -5.2), pt(3.0, 0.0), 1.8 * s, color);
                         stroke_line(window, pt(3.0, 0.0), pt(-2.8, 5.2), 1.8 * s, color);
+                    }
+                    GlassIconKind::ChevronDown => {
+                        stroke_line(window, pt(-4.8, -2.2), pt(0.0, 2.8), 1.7 * s, color);
+                        stroke_line(window, pt(0.0, 2.8), pt(4.8, -2.2), 1.7 * s, color);
+                    }
+                    GlassIconKind::ChevronUp => {
+                        stroke_line(window, pt(-4.8, 2.2), pt(0.0, -2.8), 1.7 * s, color);
+                        stroke_line(window, pt(0.0, -2.8), pt(4.8, 2.2), 1.7 * s, color);
                     }
                     GlassIconKind::Trash => {
                         stroke_line(window, pt(-5.6, -3.6), pt(5.6, -3.6), 1.5 * s, color);
