@@ -200,6 +200,7 @@ pub struct GlassIconButton {
     size: f32,
     icon_size: f32,
     active: bool,
+    danger: bool,
     alpha: f32,
     tooltip: Option<SharedString>,
     on_click: Option<Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>>,
@@ -218,6 +219,7 @@ impl GlassIconButton {
             size: 30.0,
             icon_size: 16.0,
             active: false,
+            danger: false,
             alpha: 1.0,
             tooltip: None,
             on_click: None,
@@ -236,6 +238,11 @@ impl GlassIconButton {
 
     pub fn active(mut self, active: bool) -> Self {
         self.active = active;
+        self
+    }
+
+    pub fn danger(mut self, danger: bool) -> Self {
+        self.danger = danger;
         self
     }
 
@@ -268,15 +275,25 @@ impl RenderOnce for GlassIconButton {
         let interactive = alpha > 0.04;
 
         let icon_color = with_alpha(
-            if self.active {
+            if self.danger {
+                p.danger_text
+            } else if self.active {
                 p.accent_fill
             } else {
                 p.secondary_text
             },
             alpha,
         );
-        let hover_fill = with_alpha(p.icon_button_hover_fill, alpha);
-        let active_fill = with_alpha(p.icon_button_pressed_fill, alpha);
+        let hover_fill = if self.danger {
+            with_alpha(p.danger_text, 0.18 * alpha)
+        } else {
+            with_alpha(p.icon_button_hover_fill, alpha)
+        };
+        let active_fill = if self.danger {
+            with_alpha(p.danger_text, 0.28 * alpha)
+        } else {
+            with_alpha(p.icon_button_pressed_fill, alpha)
+        };
 
         let on_click = self.on_click;
         let tooltip = self.tooltip;

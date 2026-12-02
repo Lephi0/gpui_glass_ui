@@ -46,15 +46,15 @@ use windows_sys::Win32::{
         WindowsAndMessaging::{
             BeginDeferWindowPos, BringWindowToTop, CallWindowProcW, DefWindowProcW,
             DeferWindowPos, EndDeferWindowPos, FindWindowExW, GWL_EXSTYLE, GWL_STYLE,
-            GWLP_HWNDPARENT, GWLP_WNDPROC, GetCursorPos, GetForegroundWindow, GetPropW,
-            GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-            HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, HTCAPTION, IsWindowVisible, MA_NOACTIVATE,
-            PostMessageW, RemovePropW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW,
-            SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-            SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetPropW, SetWindowLongPtrW,
-            SetWindowPos, ShowWindow, ShowWindowAsync, WM_MOUSEACTIVATE, WM_NCACTIVATE,
-            WM_NCDESTROY, WM_NCLBUTTONDOWN, WNDPROC, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
-            WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU,
+            GWLP_HWNDPARENT, GWLP_WNDPROC, GetClientRect, GetCursorPos, GetForegroundWindow,
+            GetPropW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+            GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOP, HWND_TOPMOST, HTCAPTION,
+            IsWindowVisible, MA_NOACTIVATE, PostMessageW, RemovePropW, SM_CXSCREEN, SM_CYSCREEN,
+            SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+            SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetForegroundWindow, SetPropW,
+            SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync, WM_MOUSEACTIVATE,
+            WM_NCACTIVATE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WNDPROC, WS_EX_APPWINDOW,
+            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU,
         },
     },
 };
@@ -460,6 +460,38 @@ pub fn get_window_rect_px(hwnd_raw: Option<isize>) -> Option<[i32; 4]> {
     #[cfg(not(windows))]
     let _ = hwnd_raw;
     None
+}
+
+/// Returns `[extra_w, extra_h]` physical pixels added by the Win32 non-client window frame
+/// (`GetWindowRect` minus `GetClientRect`), so callers can size outer bounds to obtain an exact client area.
+pub fn get_window_frame_overhead_px(hwnd_raw: Option<isize>) -> [i32; 2] {
+    #[cfg(windows)]
+    if let Some(raw) = hwnd_raw {
+        let hwnd = raw as HWND;
+        unsafe {
+            let mut wr = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            let mut cr = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetWindowRect(hwnd, &mut wr) != 0 && GetClientRect(hwnd, &mut cr) != 0 {
+                return [
+                    ((wr.right - wr.left) - (cr.right - cr.left)).max(0),
+                    ((wr.bottom - wr.top) - (cr.bottom - cr.top)).max(0),
+                ];
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = hwnd_raw;
+    [0, 0]
 }
 
 /// Checks if a given physical screen position `(x, y)` is visible on any connected monitor.
